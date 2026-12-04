@@ -201,9 +201,18 @@ fn main() -> anyhow::Result<()> {
     // SwarmBuilder isn't Send: drive it from a LocalSet on its own runtime thread
     let h = rt.handle().clone();
     std::thread::Builder::new().name("swarm".into()).spawn(move || {
+        // a panic here would leave the process half-dead (panel up, bots frozen): die instead,
+        // the guardian restarts us
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |i| {
+            hook(i);
+            let msg = format!("PANIC: {i}");
+            app::app().log("", 1, msg.clone());
+            let _ = std::fs::write(std::path::Path::new(&std::env::var("ANARCHIA_DATA").unwrap_or_else(|_| "data".into())).join("crash.log"), format!("{msg}\n"));
+        }));
         let local = tokio::task::LocalSet::new();
         let _g = h.enter();
-        h.block_on(local.run_until(async {
+        let swarm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.block_on(local.run_until(async {
             let r = SwarmBuilder::new_without_plugins()
                 .add_plugins(azalea::DefaultPlugins)
                 .add_plugins(azalea::DefaultBotPlugins)
@@ -218,7 +227,11 @@ fn main() -> anyhow::Result<()> {
                 .await;
             let Err(e) = r;
             app::app().log("", 1, format!("swarm: {e}"));
-        }));
+        }))));
+        if swarm.is_err() {
+            app::app().log("", 1, "swarm: panic — restart procesu");
+            std::process::exit(3);
+        }
     })?;
     rt.spawn(app::supervisor());
 

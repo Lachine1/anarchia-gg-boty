@@ -33,6 +33,7 @@ pub enum Phase {
     AfkMenu,
     Afk,
     Dropping,
+    Hold,
 }
 
 impl Phase {
@@ -50,6 +51,7 @@ impl Phase {
             Phase::AfkMenu => "/afk",
             Phase::Afk => "afk",
             Phase::Dropping => "oddawanie",
+            Phase::Hold => "w grze (hold)",
         }
     }
 }
@@ -83,6 +85,8 @@ pub struct Rt {
     pub inv: Vec<InvItem>,
     pub inv_state: u32,
     pub sidebar: std::collections::HashMap<String, String>,
+    pub last_chat: String,
+    pub logins: u32,
 }
 
 impl Rt {
@@ -135,14 +139,16 @@ impl State {
     pub fn watchdog(&self, _c: &Client) -> Option<String> {
         let r = self.rt.lock();
         let now = Instant::now();
+        // a server transfer can sit in a limbo queue with no packets for a while
+        let quiet = match r.phase { Phase::Transfer | Phase::Dropping => 150, _ => 45 };
         if let Some(t) = r.last_packet {
-            if now - t > Duration::from_secs(45) {
-                return Some("brak pakietów od 45s".into());
+            if now - t > Duration::from_secs(quiet) {
+                return Some(format!("brak pakietów od {quiet}s"));
             }
         }
         let in_phase = r.phase_at.map(|t| now - t).unwrap_or_default();
         let limit = match r.phase {
-            Phase::Afk | Phase::Dropping | Phase::Offline | Phase::NoProxy => return None,
+            Phase::Afk | Phase::Dropping | Phase::Hold | Phase::Offline | Phase::NoProxy => return None,
             Phase::Settings => 60,
             Phase::Connecting | Phase::Auth | Phase::Verify | Phase::Lobby => 120,
             Phase::Transfer | Phase::Smp | Phase::AfkMenu => 150,
@@ -341,6 +347,7 @@ fn on_packet(bot: &mut Client, st: &State, p: &ClientboundGamePacket) {
         }
         ClientboundGamePacket::Login(_) | ClientboundGamePacket::Respawn(_) => {
             let mut r = st.rt.lock();
+            r.logins += 1;
             r.walking = false;
             r.window = None;
             r.handled_window = None;
@@ -512,6 +519,7 @@ fn on_chat(bot: &Client, st: &State, t: &str) {
     if player_chat {
         return;
     }
+    st.rt.lock().last_chat = t.to_string();
     let pw = st.rt.lock().password.clone();
     if let Some(code) = register_code(t) {
         if !std::mem::replace(&mut st.rt.lock().auth_sent, true) {
@@ -715,6 +723,31 @@ pub fn send_afk(bot: Client, st: State) {
     });
 }
 
+/// Leave the AFK server and stay in the game: /spawn until the teleport lands, no AFK machine.
+pub fn hold(bot: Client, st: State) {
+    tokio::spawn(async move {
+        st.set_phase(Phase::Hold);
+        for _ in 0..8 {
+            st.rt.lock().last_chat.clear();
+            bot.send_command_packet("spawn");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut landed = false;
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let lc = st.rt.lock().last_chat.to_lowercase();
+                if lc.contains("przeteleportowany") { landed = true; break; }
+                if let Some(i) = lc.find("odczekaj") {
+                    let secs: u64 = lc[i..].split_whitespace().find_map(|w| w.trim_end_matches('s').trim_end_matches('!').parse().ok()).unwrap_or(3);
+                    tokio::time::sleep(Duration::from_secs(secs.min(10) + 1)).await;
+                    break;
+                }
+            }
+            if landed { break; }
+        }
+        st.log(2, "hold: zostaję w grze");
+    });
+}
+
 /// Hand over cheques (money) and crate keys to `target`: /czek, /tpa, wait until close, look, throw.
 pub async fn drop_to(bot: Client, st: State, target: String) {
     if std::mem::replace(&mut st.rt.lock().drop_busy, true) {
@@ -741,7 +774,6 @@ async fn drop_inner(bot: &Client, st: &State, target: &str) -> anyhow::Result<(f
     if !crate::app::valid_name(target) {
         anyhow::bail!("zły nick");
     }
-    // 1) money → cheque (only if there is any)
     let bal = st.rt.lock().balance;
     let min = app().cfg.read().min_cheque as f64;
     let amount = bal.unwrap_or(0.0).floor();
@@ -750,25 +782,76 @@ async fn drop_inner(bot: &Client, st: &State, target: &str) -> anyhow::Result<(f
     if !cheque && !keys_in_inv {
         anyhow::bail!("nic do oddania (saldo {amount:.0}$ < {min:.0}$, brak kluczy)");
     }
-    if cheque {
-        bot.send_command_packet(&format!("czek {}", amount as u64));
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+    // 1) leave the AFK server: /czek and /tpa only work in the game
+    if !matches!(st.phase(), Phase::Smp | Phase::Hold) {
+        let logins = st.rt.lock().logins;
+        bot.send_command_packet("spawn");
+        st.log(2, "oddawanie: powrót do gry");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while st.rt.lock().logins == logins && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(jitter(5000))).await; // sector-change cooldown
     }
-    // 2) go to spawn then /tpa target
-    bot.send_command_packet("spawn");
-    tokio::time::sleep(Duration::from_millis(6000)).await;
-    bot.send_command_packet(&format!("tpa {target}"));
+    // 2) money → cheque, and only what the server actually created
+    if cheque {
+        let has_cheque = |st: &State| st.rt.lock().inv.iter().any(|i| is_cheque(&i.id, &i.title, &i.lore));
+        for _ in 0..4 {
+            st.rt.lock().last_chat.clear();
+            bot.send_command_packet(&format!("czek {}", amount as u64));
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline && !has_cheque(st) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if has_cheque(st) {
+                break;
+            }
+            let lc = st.rt.lock().last_chat.to_lowercase();
+            if let Some(i) = lc.find("odczekaj") {
+                let secs: u64 = lc[i..].split_whitespace().find_map(|w| w.trim_end_matches('s').trim_end_matches('!').parse().ok()).unwrap_or(3);
+                tokio::time::sleep(Duration::from_secs(secs.min(10) + 1)).await;
+                continue;
+            }
+            break;
+        }
+        if !has_cheque(st) {
+            st.log(1, format!("serwer nie utworzył czeku na {amount:.0}$: {}", st.rt.lock().last_chat.chars().take(120).collect::<String>()));
+        }
+    }
+    // 3) /tpa the target, retrying through the sector cooldown
+    for _ in 0..8 {
+        st.rt.lock().last_chat.clear();
+        bot.send_command_packet(&format!("tpa {target}"));
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && st.rt.lock().last_chat.is_empty() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let reply = st.rt.lock().last_chat.to_lowercase();
+        if let Some(i) = reply.find("odczekaj") {
+            let secs: u64 = reply[i..].split_whitespace().find_map(|w| w.trim_end_matches('s').trim_end_matches('!').parse().ok()).unwrap_or(3);
+            tokio::time::sleep(Duration::from_secs(secs.min(10) + 1)).await;
+            continue;
+        }
+        break;
+    }
     st.log(2, format!("/tpa {target} — czekam na akceptację"));
-    // 3) wait for the target to be within 6 blocks (max 90s)
+    // 4) wait until the target is within reach (max 90s)
     let deadline = Instant::now() + Duration::from_secs(90);
+    let mut last_trace = Instant::now();
     let target_pos = loop {
         if Instant::now() > deadline {
             anyhow::bail!("{target} nie zaakceptował /tpa");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+        let Some(my) = my_pos(bot) else { continue };
         if let Some(p) = player_pos(bot, target) {
-            if p.distance_to(&bot.position()) < 6.0 {
+            let d = p.distance_to(&my);
+            if d < 4.0 {
                 break p;
+            }
+            if (Instant::now().duration_since(last_trace).as_secs()) >= 5 {
+                last_trace = Instant::now();
+                st.log(3, format!("cel {target} {d:.1} kratek stąd"));
             }
         }
     };
@@ -776,7 +859,7 @@ async fn drop_inner(bot: &Client, st: &State, target: &str) -> anyhow::Result<(f
     let mut b = bot.clone();
     b.look_at(target_pos.up(1.0));
     tokio::time::sleep(Duration::from_millis(300)).await;
-    // 4) throw every cheque and key stack from the player inventory
+    // 5) throw every cheque and key stack from the player inventory
     let inv = st.rt.lock().inv.clone();
     let mut money = 0.0;
     let mut keys = 0u32;
@@ -800,8 +883,8 @@ async fn drop_inner(bot: &Client, st: &State, target: &str) -> anyhow::Result<(f
         click(bot, 0, sid, slot, 1, ClickType::Throw);
         tokio::time::sleep(Duration::from_millis(jitter(250))).await;
     }
-    if money == 0.0 && cheque {
-        money = amount;
+    if money == 0.0 && keys == 0 {
+        anyhow::bail!("nie było czego wyrzucić (brak czeku/kluczy w ekwipunku)");
     }
     {
         let mut r = st.rt.lock();
@@ -811,6 +894,29 @@ async fn drop_inner(bot: &Client, st: &State, target: &str) -> anyhow::Result<(f
         r.balance = r.balance.map(|b| (b - money).max(0.0));
     }
     Ok((money, keys))
+}
+
+/// Where every tab-list player is, for debugging the drop target search.
+pub fn players_dbg(bot: &Client) -> serde_json::Value {
+    let tab = bot.tab_list();
+    let mut ecs = bot.ecs.lock();
+    let my_world = ecs.get::<azalea::world::InstanceName>(bot.entity).cloned();
+    let mut out = serde_json::Map::new();
+    for (uuid, p) in tab.iter() {
+        let mut q = ecs.query::<(&azalea::entity::EntityUuid, &azalea::entity::Position, &azalea::world::InstanceName)>();
+        let found = q.iter(&ecs).find(|(u, _, _)| ***u == *uuid).map(|(_, pos, w)| (azalea::Vec3::from(pos), w.clone()));
+        out.insert(p.profile.name.clone(), serde_json::json!({
+            "uuid": uuid.to_string(), "pos": found.as_ref().map(|f| [f.0.x, f.0.y, f.0.z]),
+            "world": found.as_ref().map(|f| f.1.0.to_string()), "same_world": found.as_ref().map(|f| Some(&f.1) == my_world.as_ref()),
+        }));
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Local player position, without panicking when the entity is mid-respawn.
+pub fn my_pos(bot: &Client) -> Option<azalea::Vec3> {
+    let ecs = bot.ecs.lock();
+    ecs.get::<azalea::entity::Position>(bot.entity).map(azalea::Vec3::from)
 }
 
 fn player_pos(bot: &Client, name: &str) -> Option<azalea::Vec3> {

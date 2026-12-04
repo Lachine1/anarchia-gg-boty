@@ -251,13 +251,19 @@ async fn action(Json(b): Json<ActBody>) -> Json<Value> {
             for name in names { if let Some((c, _)) = a.client(&name) { if let Some(cmd) = t.strip_prefix('/') { c.send_command_packet(cmd); } else { c.chat(t); } n += 1; } }
             Json(json!({ "ok": true, "sent": n }))
         }
+        "hold" => {
+            for name in names { if let Some((c, s)) = a.client(&name) { crate::bot::hold(c, s); } }
+            Json(json!({ "ok": true }))
+        }
         "afk" => {
             for name in names { if let Some((c, s)) = a.client(&name) { crate::bot::send_afk(c, s); } }
             Json(json!({ "ok": true }))
         }
         "debug" => {
             let mut out = serde_json::Map::new();
-            for name in names { if let Some((_, s)) = a.client(&name) { let r = s.rt.lock(); out.insert(name, json!({"sidebar": r.sidebar, "inv": r.inv.iter().map(|i| format!("{}:{}x{} {} | {}", i.slot, i.id, i.count, i.title, i.lore)).collect::<Vec<_>>()})); } }
+            for name in names { if let Some((c, s)) = a.client(&name) { let r = s.rt.lock(); let pos = crate::bot::my_pos(&c).map(|p| [p.x, p.y, p.z]);
+                let players = crate::bot::players_dbg(&c);
+                out.insert(name, json!({"sidebar": r.sidebar, "pos": pos, "players": players, "inv": r.inv.iter().map(|i| format!("{}:{}x{} {} | {}", i.slot, i.id, i.count, i.title, i.lore)).collect::<Vec<_>>()})); } }
             Json(Value::Object(out))
         }
         _ => Json(json!({ "ok": false })),
